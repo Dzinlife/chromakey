@@ -1,7 +1,7 @@
 #!/bin/bash
 set -euo pipefail
 cd "$(dirname "$0")/.."
-app='build/Chromakey Focus.app'
+app='build/Chromakey.app'
 mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources"
 cp assets/AppIcon.icns "$app/Contents/Resources/"
 cp packaging/focus/Info.plist "$app/Contents/"

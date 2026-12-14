@@ -1,4 +1,4 @@
-# Chromakey Focus
+# Chromakey
 
 A local macOS build of [Chromakey](https://github.com/ZimengXiong/chromakey) for pairing Apple's iCloud Passwords extension with Google Chrome. It requests Chromium accessibility support when the verification dialog appears. Click the overlay or press Command-Return to bring Chrome forward and focus the extension. The first click can take several seconds while Chrome prepares the accessibility tree.
 
@@ -11,10 +11,10 @@ Requires macOS 14 or newer, Xcode command line tools and Python 3. Quit other Ch
 ```sh
 ./scripts/test-focus.sh
 ./scripts/install-focus.sh
-open "$HOME/Applications/Chromakey Focus.app"
+open "$HOME/Applications/Chromakey.app"
 ```
 
-Allow Accessibility for **Chromakey Focus** in System Settings. The app runs at login using `~/Library/LaunchAgents/local.chromakey.focus.plist`. The local build uses ad hoc signing. Changes to the executable can require a new permission grant. No Homebrew tap or upstream signing key is needed.
+Allow Accessibility for **Chromakey** in System Settings. The app runs at login using `~/Library/LaunchAgents/local.chromakey.focus.plist`. The local build uses ad hoc signing. Changes to the executable can require a new permission grant. No Homebrew tap or upstream signing key is needed.
 
 To stop the login agent, run `launchctl bootout "gui/$(id -u)/local.chromakey.focus"`. Remove its plist and the app from your user Applications folder to uninstall. Remove its permission in System Settings.
 

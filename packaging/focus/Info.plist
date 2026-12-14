@@ -3,7 +3,7 @@
 <plist version="1.0">
 <dict>
 	<key>CFBundleDisplayName</key>
-	<string>Chromakey Focus</string>
+	<string>Chromakey</string>
 	<key>CFBundleExecutable</key>
 	<string>VerificationCodeShortcut</string>
 	<key>CFBundleIconFile</key>
@@ -11,7 +11,7 @@
 	<key>CFBundleIdentifier</key>
 	<string>local.chromakey.focus</string>
 	<key>CFBundleName</key>
-	<string>Chromakey Focus</string>
+	<string>Chromakey</string>
 	<key>CFBundlePackageType</key>
 	<string>APPL</string>
 	<key>CFBundleShortVersionString</key>

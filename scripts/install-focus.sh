@@ -4,7 +4,7 @@ cd "$(dirname "$0")/.."
 ./scripts/build-focus.sh
 label=local.chromakey.focus
 domain="gui/$(id -u)"
-target="$HOME/Applications/Chromakey Focus.app"
+target="$HOME/Applications/Chromakey.app"
 agent="$HOME/Library/LaunchAgents/$label.plist"
 mkdir -p "$HOME/Applications" "$HOME/Library/LaunchAgents"
 if [[ -e "$target" ]]; then
@@ -13,7 +13,7 @@ fi
 if launchctl print "$domain/$label" >/dev/null 2>&1; then
   launchctl bootout "$domain/$label"
 fi
-ditto 'build/Chromakey Focus.app' "$target"
+ditto 'build/Chromakey.app' "$target"
 codesign --verify --strict "$target"
 python3 - "$agent" "$label" "$target" <<'PY'
 import plistlib, sys
