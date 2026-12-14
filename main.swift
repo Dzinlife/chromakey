@@ -121,10 +121,17 @@ func destination() -> Destination? {
           text(focused, kAXRoleAttribute) == kAXTextFieldRole else { return nil }
     var pid: pid_t = 0
     guard AXUIElementGetPid(focused, &pid) == .success, pid == app.processIdentifier else { return nil }
-    var ancestor: AXUIElement? = focused
+    return checkedFields(start: focused, browser: browser, pid: pid, focused: focused)
+}
+
+// An unfocused candidate may only be used to request focus, never for typing.
+func checkedFields(start: AXUIElement, browser: Browser, pid: pid_t,
+                   focused: AXUIElement? = nil) -> Destination? {
+    var ancestor: AXUIElement? = start
     for _ in 0..<24 {
         guard let node = ancestor else { return nil }
-        if text(node, kAXRoleAttribute) == "AXWebArea" {
+        let role = text(node, kAXRoleAttribute)
+        if role == "AXWebArea" {
             let rawURL = attribute(node, kAXURLAttribute)
             let url = (rawURL as? URL)?.absoluteString ?? (rawURL as? String ?? "")
             guard validPromptURL(url), text(node, kAXTitleAttribute) == "iCloud Passwords" else { return nil }
@@ -140,19 +147,68 @@ func destination() -> Destination? {
                 for item in attribute(child, kAXChildrenAttribute) as? [AXUIElement] ?? [] { walk(item, depth + 1) }
             }
             walk(node, 0)
-            guard complete, fields.count == 6,
-                  let index = fields.firstIndex(where: { CFEqual($0, focused) }) else { return nil }
+            guard complete, fields.count == 6 else { return nil }
+            let values = fields.map { text($0, kAXValueAttribute) }
+            let index: Int
+            if let focused {
+                guard let i = fields.firstIndex(where: { CFEqual($0, focused) }) else { return nil }
+                index = i
+            } else {
+                guard let i = values.firstIndex(of: "") else { return nil }
+                index = i
+            }
             for (i, field) in fields.enumerated() {
                 guard (attribute(field, kAXEnabledAttribute) as? Bool) == true else { return nil }
                 let identifier = text(field, "AXDOMIdentifier")
                 if !identifier.isEmpty && identifier != "PIN\(i)" { return nil }
             }
             return Destination(browserID: browser.identifier, pid: pid, area: node, fields: fields,
-                               values: fields.map { text($0, kAXValueAttribute) }, index: index)
+                               values: values, index: index)
         }
         ancestor = element(node, kAXParentAttribute)
     }
     return nil
+}
+
+func pairingCandidate(_ app: NSRunningApplication, _ browser: Browser) -> Destination? {
+    let pid = app.processIdentifier
+    let root = AXUIElementCreateApplication(pid)
+    AXUIElementSetMessagingTimeout(root, 0.25)
+    if let local = element(root, kAXFocusedUIElementAttribute),
+       let candidate = checkedFields(start: local, browser: browser, pid: pid) {
+        return candidate
+    }
+    // Toolbar popovers can be separate AXWindows even while Chrome reports
+    // the underlying tab as its focused window. Inspect browser chrome only.
+    var windows = attribute(root, kAXWindowsAttribute) as? [AXUIElement] ?? []
+    if let selected = element(root, kAXFocusedWindowAttribute),
+       !windows.contains(where: { CFEqual($0, selected) }) { windows.insert(selected, at: 0) }
+    var remaining = 0
+    var results = [Destination]()
+    func visit(_ node: AXUIElement, _ depth: Int) {
+        guard remaining > 0, depth < 14 else { return }
+        remaining -= 1
+        let role = text(node, kAXRoleAttribute)
+        if ["AXToolbar", "AXTabGroup", "AXMenuBar", "AXMenu"].contains(role) { return }
+        if role == "AXWebArea" {
+            if let candidate = checkedFields(start: node, browser: browser, pid: pid) {
+                results.append(candidate)
+            }
+            return
+        }
+        for child in attribute(node, kAXChildrenAttribute) as? [AXUIElement] ?? [] {
+            guard remaining > 0 else { break }
+            visit(child, depth + 1)
+        }
+    }
+    for window in windows.prefix(32) {
+        // The extension popover is untitled, or named after the extension.
+        let title = text(window, kAXTitleAttribute)
+        guard title.isEmpty || title.contains("iCloud Passwords") else { continue }
+        remaining = 180
+        visit(window, 0)
+    }
+    return results.count == 1 ? results.first : nil
 }
 
 final class OverlayClickSurface: NSView {
@@ -226,8 +282,15 @@ final class HUD: NSPanel {
         if frame.origin != origin { setFrameOrigin(origin) }
         return true
     }
+    var messageUntil: TimeInterval = 0
+    func message(_ value: String, duration: Double) {
+        label.stringValue = value
+        messageUntil = ProcessInfo.processInfo.systemUptime + duration
+    }
     func show(below window: AXUIElement) {
-        label.stringValue = "Click or ⌘↩ to fill"
+        if ProcessInfo.processInfo.systemUptime >= messageUntil {
+            label.stringValue = "Click or ⌘↩ to fill"
+        }
         guard position(below: window) else { orderOut(nil); return }
         orderFrontRegardless()
     }
@@ -273,7 +336,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         DistributedNotificationCenter.default().addObserver(self, selector: #selector(settingsRequested),
             name: Notification.Name("local.zimeng.verification-code-shortcut.settings"), object: String(getuid()))
         connect()
-        if !CommandLine.arguments.contains("--background") { showSettings() }
+        if !CommandLine.arguments.contains("--background") {
+            showSettings()
+            if !AXIsProcessTrusted() {
+                _ = AXIsProcessTrustedWithOptions([kAXTrustedCheckOptionPrompt.takeUnretainedValue() as String: true] as CFDictionary)
+            }
+        }
     }
     func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
         showSettings()
@@ -286,7 +354,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         if settingsWindow == nil {
             let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 300, height: 212),
                                   styleMask: [.titled, .closable], backing: .buffered, defer: false)
-            window.title = "Chromakey"
+            window.title = "Chromakey Focus"
             window.isReleasedWhenClosed = false
             let toggle = NSButton(checkboxWithTitle: "Enabled", target: self, action: #selector(toggleEnabled))
             toggle.state = enabled ? .on : .off
@@ -344,6 +412,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
     @objc func toggleEnabled(_ sender: NSButton) {
         UserDefaults.standard.set(sender.state != .on, forKey: "paused")
+        if !enabled { releaseBrowserRequests() }
         clear()
         handled = nil
         connect()
@@ -439,6 +508,34 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     func poll() {
         autoreleasepool { refresh() }
     }
+    // Chromium's ChromeBrowserApplication debounces AXEnhancedUserInterface
+    // for two seconds. Repeatedly setting it can postpone activation forever.
+    var requestedAX = [pid_t: NSRunningApplication]()
+    func prepareBrowser(_ app: NSRunningApplication) {
+        requestedAX = requestedAX.filter { !$0.value.isTerminated }
+        let pid = app.processIdentifier
+        guard requestedAX[pid] == nil else { return }
+        let root = AXUIElementCreateApplication(pid)
+        AXUIElementSetMessagingTimeout(root, 0.5)
+        _ = attribute(root, kAXRoleAttribute)
+        if app.bundleIdentifier == "com.google.Chrome" {
+            _ = AXUIElementSetAttributeValue(root, "AXEnhancedUserInterface" as CFString, kCFBooleanTrue)
+            requestedAX[pid] = app
+        } else {
+            _ = AXUIElementSetAttributeValue(root, "AXManualAccessibility" as CFString, kCFBooleanTrue)
+            requestedAX[pid] = app
+        }
+        _ = element(root, kAXFocusedUIElementAttribute)
+    }
+    func releaseBrowserRequests() {
+        for (pid, app) in requestedAX where !app.isTerminated {
+            let root = AXUIElementCreateApplication(pid)
+            let key = app.bundleIdentifier == "com.google.Chrome" ? "AXEnhancedUserInterface" : "AXManualAccessibility"
+            AXUIElementSetAttributeValue(root, key as CFString, kCFBooleanFalse)
+        }
+        requestedAX.removeAll()
+    }
+    func applicationWillTerminate(_ notification: Notification) { releaseBrowserRequests() }
     func refresh() {
         guard !busy else { return }
         defer { updateTimer() }
@@ -451,22 +548,108 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
         clear()
         pending = found
+        // Ask Chromium for its accessibility tree before the user's click.
+        // Do not activate a window or touch a field until approval.
+        if let app = NSRunningApplication.runningApplications(withBundleIdentifier: found.browserID)
+            .first(where: { supportedBrowser($0)?.identifier == found.browserID }) {
+            prepareBrowser(app)
+        }
         _ = bind(1, UInt32(kVK_Return), UInt32(cmdKey), &approveKey)
         watch(found.window)
         if hud == nil {
             hud = HUD()
-            hud?.onFill = { [weak self] in self?.approve() }
+            hud?.onFill = { [weak self] in self?.approve(click: true) }
         }
         hud?.show(below: found.window)
     }
     @objc func scan() { handled = nil; clear(); connect() }
-    func approve() {
-        guard !busy, let found = pending, let target = destination(),
-              target.browserID == found.browserID,
-              validPrefix(target.values, code: found.code, index: target.index) else { return }
+    func focusPopup(_ target: Destination) {
+        let field = target.fields[target.index]
+        if let win = element(field, kAXWindowAttribute) ?? element(target.area, kAXWindowAttribute) {
+            AXUIElementPerformAction(win, kAXRaiseAction as CFString)
+        }
+        AXUIElementSetAttributeValue(field, kAXFocusedAttribute as CFString, kCFBooleanTrue)
+        AXUIElementPerformAction(field, kAXPressAction as CFString)
+    }
+    func approve(click: Bool = false) {
+        guard enabled, !busy, let found = pending,
+              let current = discover(in: helpers, for: found.browserID), current.matches(found) else { return }
+        let apps = NSRunningApplication.runningApplications(withBundleIdentifier: found.browserID)
+            .filter { !$0.isTerminated && supportedBrowser($0)?.identifier == found.browserID }
+        guard apps.count == 1, let app = apps.first, let browser = supportedBrowser(app) else {
+            hud?.message("Check browser", duration: 2)
+            return
+        }
+        let front = NSWorkspace.shared.frontmostApplication
+        guard click || front?.processIdentifier == app.processIdentifier ||
+              helpers.contains(where: { $0.processIdentifier == front?.processIdentifier }) else { return }
         busy = true
-        clear()
-        waitForRelease(found, target, 0)
+        prepareBrowser(app)
+        if let target = destination(), target.pid == app.processIdentifier,
+           target.browserID == found.browserID,
+           validPrefix(target.values, code: found.code, index: target.index) {
+            clear()
+            waitForRelease(found, target, 0)
+            return
+        }
+        hud?.message("Focusing…", duration: 5)
+        let root = AXUIElementCreateApplication(app.processIdentifier)
+        AXUIElementSetMessagingTimeout(root, 0.25)
+        let candidate = pairingCandidate(app, browser)
+        if let candidate, validPrefix(candidate.values, code: found.code, index: candidate.index) {
+            focusPopup(candidate)
+        }
+        if !app.isActive {
+            _ = app.activate(options: [])
+            if !app.isActive {
+                AXUIElementSetAttributeValue(root, kAXFrontmostAttribute as CFString, kCFBooleanTrue)
+            }
+        }
+        acquire(found, app, browser, candidate, ProcessInfo.processInfo.systemUptime + 5, 0)
+    }
+    func acquire(_ found: Discovery, _ app: NSRunningApplication, _ browser: Browser,
+                 _ pinned: Destination?, _ deadline: TimeInterval, _ attempt: Int) {
+        guard enabled, !app.isTerminated, let current = discover(in: helpers, for: found.browserID),
+              current.matches(found) else { finish(); return }
+        guard ProcessInfo.processInfo.systemUptime < deadline else {
+            hud?.message(!app.isActive ? "Chrome inactive" : (pinned == nil ? "No PIN window" : "PIN focus failed"), duration: 4)
+            finish()
+            return
+        }
+        var candidate = pinned
+        if !app.isActive && attempt > 3, let front = NSWorkspace.shared.frontmostApplication,
+           !helpers.contains(where: { $0.processIdentifier == front.processIdentifier }),
+           front.processIdentifier != app.processIdentifier { finish(); return }
+        if !app.isActive && attempt % 8 == 4 {
+            let root = AXUIElementCreateApplication(app.processIdentifier)
+            AXUIElementSetAttributeValue(root, kAXFrontmostAttribute as CFString, kCFBooleanTrue)
+        }
+        // Chrome may replace the AX tree on activation. Re-discover the
+        // destination from the system focus, and pin it only once typing begins.
+        if app.isActive {
+            if let target = destination(), target.pid == app.processIdentifier,
+               target.browserID == found.browserID,
+               validPrefix(target.values, code: found.code, index: target.index) {
+                clear()
+                waitForRelease(found, target, 0)
+                return
+            }
+            if attempt % 8 == 5 {
+                let root = AXUIElementCreateApplication(app.processIdentifier)
+                AXUIElementSetMessagingTimeout(root, 0.25)
+                _ = attribute(root, kAXRoleAttribute)
+                _ = attribute(root, kAXWindowsAttribute)
+            }
+            if attempt % 4 == 0, let next = pairingCandidate(app, browser),
+               validPrefix(next.values, code: found.code, index: next.index) {
+                candidate = next
+                focusPopup(next)
+            }
+        }
+        let nextCandidate = candidate
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.06) { [weak self] in
+            self?.acquire(found, app, browser, nextCandidate, deadline, attempt + 1)
+        }
     }
     func waitForRelease(_ found: Discovery, _ target: Destination, _ attempts: Int) {
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.05) {
@@ -481,8 +664,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
     func finish() { busy = false; poll() }
     func type(_ found: Discovery, target: Destination, index: Int, retry: Int = 0) {
-        guard enabled, let current = discover(in: helpers, for: found.browserID), current.matches(found),
-              let focused = destination(), focused.matches(target) else { finish(); return }
+        guard enabled, let current = discover(in: helpers, for: found.browserID), current.matches(found)
+            else { finish(); return }
+        guard let focused = destination(), focused.matches(target) else {
+            // A field can disappear briefly between key events. Do not send
+            // a digit unless the exact original elements have returned.
+            if retry < 8, NSWorkspace.shared.frontmostApplication?.processIdentifier == target.pid {
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.04) { [weak self] in
+                    self?.type(found, target: target, index: index, retry: retry + 1)
+                }
+            } else { finish() }
+            return
+        }
         if focused.index != index || !validPrefix(focused.values, code: found.code, index: index) {
             let waiting = index > 0 && (focused.index == index - 1 || focused.index == index) &&
                 (validPrefix(focused.values, code: found.code, index: index - 1) ||
